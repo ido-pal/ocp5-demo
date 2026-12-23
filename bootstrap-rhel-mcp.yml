@@ -132,20 +132,13 @@
         group: linux-mcp
         mode: "0755"
 
-    - name: Deploy MCP authorization policy (lab-friendly local access)
-      ansible.builtin.copy:
+    - name: Deploy MCP authorization policy (LOCAL_ONLY read-only tools)
+      ansible.builtin.template:
+        src: linux-mcp-server.policy.yaml.j2
         dest: "{{ mcp_config_dir }}/policy.yaml"
         owner: linux-mcp
         group: linux-mcp
         mode: "0644"
-        content: |
-          # Lab/demo policy: allow tools for local callers only.
-          # Do not expose the MCP endpoint publicly without authentication.
-          rules:
-            - host: localhost
-              tools: ["*"]
-              all_users: true
-              action: local
 
     - name: Ensure firewalld is installed
       ansible.builtin.dnf:
@@ -238,12 +231,46 @@
           delay: 3
           until: mcp_initialize is succeeded
 
+        - name: "7. Validate authorization by calling get_system_information"
+          ansible.builtin.shell: |
+            set -euo pipefail
+            SESSION=$(curl -sS -D - -o /tmp/mcp-init-body.txt \
+              -H 'Content-Type: application/json' \
+              -H 'Accept: application/json, text/event-stream' \
+              -X POST "http://127.0.0.1:{{ mcp_listen_port }}{{ mcp_path }}" \
+              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"aap-bootstrap-rhel-mcp","version":"1.0.0"}}}' \
+              | awk 'BEGIN{IGNORECASE=1} /^mcp-session-id:/ {print $2}' | tr -d '\r')
+            curl -sS -o /dev/null \
+              -H 'Content-Type: application/json' \
+              -H 'Accept: application/json, text/event-stream' \
+              ${SESSION:+-H "Mcp-Session-Id: ${SESSION}"} \
+              -X POST "http://127.0.0.1:{{ mcp_listen_port }}{{ mcp_path }}" \
+              -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' || true
+            RESP=$(curl -sS \
+              -H 'Content-Type: application/json' \
+              -H 'Accept: application/json, text/event-stream' \
+              ${SESSION:+-H "Mcp-Session-Id: ${SESSION}"} \
+              -X POST "http://127.0.0.1:{{ mcp_listen_port }}{{ mcp_path }}" \
+              -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_system_information","arguments":{}}}')
+            echo "$RESP" | tee /tmp/mcp-tool-call.txt
+            echo "$RESP" | grep -qi 'Authorization denied' && exit 2
+            echo "$RESP" | grep -Eqi 'linux|kernel|hostname|rhel|os' || exit 3
+          args:
+            executable: /bin/bash
+          register: mcp_tool_check
+          changed_when: false
+          retries: 5
+          delay: 3
+          until: mcp_tool_check.rc == 0
+
         - name: Report bootstrap complete
           ansible.builtin.debug:
             msg: >-
               linux-mcp-server is active with ExecStart
               '/usr/bin/linux-mcp-server --transport streamable_http --host 0.0.0.0 --port 8000 --path /mcp --host-mode LOCAL_ONLY',
-              listening on 0.0.0.0:{{ mcp_listen_port }}, and answered MCP initialize.
+              LINUX_MCP_POLICY_PATH={{ mcp_config_dir }}/policy.yaml (@fixed / localhost / local),
+              listening on 0.0.0.0:{{ mcp_listen_port }}, answered MCP initialize,
+              and successfully executed get_system_information.
               host-mode LOCAL_ONLY — do not expose publicly without authentication.
 
       rescue:

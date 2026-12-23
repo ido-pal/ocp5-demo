@@ -1,0 +1,13 @@
+# Authorization policy for linux-mcp-server (schema 1.8.x).
+#
+# host-mode remains LOCAL_ONLY: tools only inspect this host (no SSH / remote hosts).
+# Streamable HTTP still requires an explicit policy — without policy_path, HTTP denies all tools.
+#
+# @fixed = read-only diagnostic toolset (system, services, network, processes, storage, logs, PCP).
+# run_script / remote SSH actions are not granted here.
+rules:
+  - host: localhost
+    tools:
+      - "@fixed"
+    all_users: true
+    action: local

@@ -17,9 +17,10 @@ Ansible content to register a RHEL host with RHSM and run **linux-mcp-server** o
 2. Registers the host with Red Hat Subscription Management (`auto_attach`).
 3. Enables BaseOS, AppStream, and Extensions repos.
 4. Installs `linux-mcp-server` via `dnf`, with a `pip` fallback for RHEL 9 when the RPM is unavailable.
-5. Deploys a lab-friendly authorization policy and systemd service.
-6. Opens firewalld TCP/8000 and starts the service.
-7. Waits until `127.0.0.1:8000` is listening.
+5. Deploys an authorization policy (`@fixed` read-only tools on `localhost` with `action: local`) and a systemd unit with explicit CLI args plus `LINUX_MCP_POLICY_PATH` (required for Streamable HTTP tool authorization):
+   `/usr/bin/linux-mcp-server --transport streamable_http --host 0.0.0.0 --port 8000 --path /mcp --host-mode LOCAL_ONLY`
+6. Opens firewalld TCP/8000, daemon-reloads, restarts/enables the service.
+7. Verifies the unit is active, `0.0.0.0:8000` is listening, MCP `initialize` succeeds, and `get_system_information` is authorized (dumps journalctl on failure).
 
 ## AAP setup (after you push this repo)
 
@@ -48,5 +49,5 @@ Do **not** commit real RHSM passwords.
 
 ## Notes
 
-- HTTP transport without a policy denies all access; this repo ships a demo `policy.yaml` that allows local tool use for all users. Tighten before production.
+- HTTP/Streamable HTTP without `LINUX_MCP_POLICY_PATH` denies all tool calls (initialize still works). This repo sets the env on the unit and ships `policy.yaml` granting `@fixed` (read-only) tools for `host: localhost` / `action: local`. It does not enable remote host management or disable authorization.
 - OpenShift already has Service `ido/rhel-mcp` → VM port 8000 and Route `rhel-mcp-ido.apps...`.

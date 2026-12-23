@@ -10,6 +10,9 @@ StateDirectory=linux-mcp-server
 LogsDirectory=linux-mcp-server
 Environment=HOME=/var/lib/linux-mcp-server
 Environment=XDG_DATA_HOME=/var/lib/linux-mcp-server
+# Required for Streamable HTTP: without policy_path, AuthorizationMiddleware denies every tool.
+Environment=LINUX_MCP_POLICY_PATH={{ mcp_config_dir }}/policy.yaml
+Environment=LINUX_MCP_ALLOWED_LOG_PATHS={{ mcp_allowed_log_paths }}
 ExecStart=/usr/bin/linux-mcp-server --transport streamable_http --host 0.0.0.0 --port 8000 --path /mcp --host-mode LOCAL_ONLY
 Restart=on-failure
 RestartSec=5

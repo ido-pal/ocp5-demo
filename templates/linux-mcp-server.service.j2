@@ -1,0 +1,22 @@
+[Unit]
+Description=Linux MCP Server (HTTP)
+Documentation=https://rhel-lightspeed.github.io/linux-mcp-server/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-{{ mcp_env_file }}
+ExecStart={{ mcp_binary }}
+Restart=on-failure
+RestartSec=5
+User=root
+
+# Hardening (adjust if your package drops privileges itself)
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

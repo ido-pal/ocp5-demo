@@ -1,0 +1,203 @@
+---
+# Bootstrap RHEL MCP on a subscribed RHEL host.
+# Expects AAP "Red Hat Subscription" credential injectors:
+#   rhsm_username / rhsm_password
+#
+# Designed for OpenShift Virtualization VMs exposed via a Service on port 8000
+# (e.g. ido/rhel-mcp -> vm.kubevirt.io/name=rhel9-vm).
+
+- name: Bootstrap RHEL MCP
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    mcp_listen_host: "0.0.0.0"
+    mcp_listen_port: 8000
+    mcp_path: "/mcp"
+    mcp_host_mode: "local-only"
+    mcp_allowed_log_paths: >-
+      /var/log/messages,/var/log/secure,/var/log/audit/audit.log,/var/log/dnf.log
+    mcp_service_name: linux-mcp-server
+    mcp_config_dir: /etc/linux-mcp
+    mcp_env_file: /etc/sysconfig/linux-mcp-server
+    mcp_binary: /usr/bin/linux-mcp-server
+    # RHEL 9: BaseOS + AppStream. Extensions package path varies by release.
+    rhsm_repos:
+      - "rhel-{{ ansible_distribution_major_version }}-for-{{ ansible_architecture }}-baseos-rpms"
+      - "rhel-{{ ansible_distribution_major_version }}-for-{{ ansible_architecture }}-appstream-rpms"
+      - "rhel-{{ ansible_distribution_major_version }}-for-{{ ansible_architecture }}-extensions-rpms"
+
+  pre_tasks:
+    - name: Require RHSM credentials from credential injectors
+      ansible.builtin.assert:
+        that:
+          - rhsm_username is defined
+          - rhsm_username | length > 0
+          - rhsm_password is defined
+          - rhsm_password | length > 0
+        fail_msg: >-
+          Attach an AAP credential of type "Red Hat Subscription" so
+          rhsm_username and rhsm_password are injected as extra_vars.
+
+    - name: Require a Red Hat family OS
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == "RedHat"
+        fail_msg: "This playbook targets RHEL/CentOS/Rocky/Alma only."
+
+  tasks:
+    - name: Register host with Red Hat Subscription Management
+      community.general.redhat_subscription:
+        state: present
+        username: "{{ rhsm_username }}"
+        password: "{{ rhsm_password }}"
+        auto_attach: true
+        force_register: false
+      no_log: true
+
+    - name: Enable required RHSM repositories
+      community.general.rhsm_repository:
+        name: "{{ rhsm_repos }}"
+        state: enabled
+      register: rhsm_repo_result
+      failed_when: false
+
+    - name: Show repository enablement result
+      ansible.builtin.debug:
+        msg: >-
+          RHSM repos enable rc/msg: {{ rhsm_repo_result.msg | default(rhsm_repo_result) }}.
+          Continuing; dnf will fail clearly if repos are missing.
+
+    - name: Install linux-mcp-server from dnf (preferred)
+      ansible.builtin.dnf:
+        name: linux-mcp-server
+        state: present
+        update_cache: true
+      register: mcp_dnf
+      ignore_errors: true
+
+    - name: Fall back to pip install when RPM is unavailable
+      when: mcp_dnf is failed
+      block:
+        - name: Ensure python3 and pip are present
+          ansible.builtin.dnf:
+            name:
+              - python3
+              - python3-pip
+            state: present
+
+        - name: Install linux-mcp-server via pip
+          ansible.builtin.pip:
+            name: linux-mcp-server
+            state: present
+            executable: pip3
+
+        - name: Resolve linux-mcp-server binary path
+          ansible.builtin.command:
+            cmd: python3 -c "import shutil; print(shutil.which('linux-mcp-server') or '')"
+          register: mcp_which
+          changed_when: false
+
+        - name: Set binary path from pip install
+          ansible.builtin.set_fact:
+            mcp_binary: "{{ mcp_which.stdout | trim }}"
+          when: mcp_which.stdout | trim | length > 0
+
+    - name: Ensure MCP binary exists
+      ansible.builtin.stat:
+        path: "{{ mcp_binary }}"
+      register: mcp_bin_stat
+
+    - name: Fail if linux-mcp-server is not installed
+      ansible.builtin.assert:
+        that:
+          - mcp_bin_stat.stat.exists
+        fail_msg: >-
+          linux-mcp-server was not found after dnf/pip install.
+          Check subscription, repos, and network access to PyPI/CDN.
+
+    - name: Create MCP configuration directory
+      ansible.builtin.file:
+        path: "{{ mcp_config_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Deploy MCP authorization policy (lab-friendly local access)
+      ansible.builtin.copy:
+        dest: "{{ mcp_config_dir }}/policy.yaml"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Lab/demo policy: allow all users to run tools on localhost.
+          # Tighten claims/auth for production HTTP deployments.
+          rules:
+            - host: localhost
+              tools: ["*"]
+              all_users: true
+              action: local
+
+    - name: Deploy MCP environment file
+      ansible.builtin.template:
+        src: linux-mcp-server.env.j2
+        dest: "{{ mcp_env_file }}"
+        owner: root
+        group: root
+        mode: "0640"
+
+    - name: Deploy systemd unit for linux-mcp-server
+      ansible.builtin.template:
+        src: linux-mcp-server.service.j2
+        dest: "/etc/systemd/system/{{ mcp_service_name }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Ensure firewalld is installed
+      ansible.builtin.dnf:
+        name: firewalld
+        state: present
+      ignore_errors: true
+
+    - name: Start and enable firewalld
+      ansible.builtin.service:
+        name: firewalld
+        state: started
+        enabled: true
+      ignore_errors: true
+
+    - name: Allow MCP HTTP port through firewalld
+      ansible.posix.firewalld:
+        port: "{{ mcp_listen_port }}/tcp"
+        permanent: true
+        state: enabled
+        immediate: true
+      ignore_errors: true
+
+    - name: Enable and start linux-mcp-server
+      ansible.builtin.systemd:
+        name: "{{ mcp_service_name }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Wait for MCP HTTP port to listen
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ mcp_listen_port }}"
+        timeout: 60
+
+    - name: Report bootstrap complete
+      ansible.builtin.debug:
+        msg: >-
+          linux-mcp-server is listening on {{ mcp_listen_host }}:{{ mcp_listen_port }}{{ mcp_path }}.
+          OpenShift Service/Route can target VM port {{ mcp_listen_port }}.
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true

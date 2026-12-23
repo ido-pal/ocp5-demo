@@ -3,8 +3,8 @@
 # Expects AAP "Red Hat Subscription" credential injectors:
 #   rhsm_username / rhsm_password
 #
-# Designed for OpenShift Virtualization VMs exposed via a Service on port 8000
-# (e.g. ido/rhel-mcp -> vm.kubevirt.io/name=rhel9-vm).
+# linux-mcp-server listens on 0.0.0.0:8000/mcp with --host-mode LOCAL_ONLY
+# (local/lab access only — do not expose publicly without authentication).
 
 - name: Bootstrap RHEL MCP
   hosts: all
@@ -15,13 +15,16 @@
     mcp_listen_host: "0.0.0.0"
     mcp_listen_port: 8000
     mcp_path: "/mcp"
-    mcp_host_mode: "local-only"
+    mcp_host_mode: "LOCAL_ONLY"
     mcp_allowed_log_paths: >-
       /var/log/messages,/var/log/secure,/var/log/audit/audit.log,/var/log/dnf.log
     mcp_service_name: linux-mcp-server
     mcp_config_dir: /etc/linux-mcp
     mcp_env_file: /etc/sysconfig/linux-mcp-server
     mcp_binary: /usr/bin/linux-mcp-server
+    mcp_exec_start: >-
+      /usr/bin/linux-mcp-server --transport streamable_http --host 0.0.0.0
+      --port 8000 --path /mcp --host-mode LOCAL_ONLY
     # RHEL 9: BaseOS + AppStream. Extensions package path varies by release.
     rhsm_repos:
       - "rhel-{{ ansible_distribution_major_version }}-for-{{ ansible_architecture }}-baseos-rpms"
@@ -132,8 +135,8 @@
         group: root
         mode: "0644"
         content: |
-          # Lab/demo policy: allow all users to run tools on localhost.
-          # Tighten claims/auth for production HTTP deployments.
+          # Lab/demo policy: allow tools for local callers only.
+          # Do not expose the MCP endpoint publicly without authentication.
           rules:
             - host: localhost
               tools: ["*"]
@@ -157,6 +160,9 @@
         mode: "0644"
       notify: Reload systemd
 
+    - name: Apply systemd unit changes immediately
+      ansible.builtin.meta: flush_handlers
+
     - name: Ensure firewalld is installed
       ansible.builtin.dnf:
         name: firewalld
@@ -178,24 +184,98 @@
         immediate: true
       ignore_errors: true
 
-    - name: Enable and start linux-mcp-server
+    - name: Enable and restart linux-mcp-server
       ansible.builtin.systemd:
         name: "{{ mcp_service_name }}"
         enabled: true
-        state: started
+        state: restarted
         daemon_reload: true
+      register: mcp_service_restart
 
-    - name: Wait for MCP HTTP port to listen
+    - name: Confirm linux-mcp-server is active before port check
+      ansible.builtin.command:
+        cmd: systemctl is-active {{ mcp_service_name }}
+      register: mcp_active
+      changed_when: false
+      retries: 10
+      delay: 2
+      until: mcp_active.stdout == "active"
+
+    - name: Wait for MCP HTTP port on the target VM
       ansible.builtin.wait_for:
         host: 127.0.0.1
         port: "{{ mcp_listen_port }}"
-        timeout: 60
+        delay: 2
+        timeout: 90
+        state: started
+      register: mcp_port_wait
+      ignore_errors: true
+
+    - name: Collect service diagnostics when port is not listening
+      when: mcp_port_wait is failed
+      block:
+        - name: Capture systemctl status for linux-mcp-server
+          ansible.builtin.command:
+            cmd: systemctl status {{ mcp_service_name }} --no-pager -l
+          register: mcp_systemctl_status
+          changed_when: false
+          failed_when: false
+
+        - name: Capture recent journalctl logs for linux-mcp-server
+          ansible.builtin.command:
+            cmd: journalctl -u {{ mcp_service_name }} -n 100 --no-pager
+          register: mcp_journal
+          changed_when: false
+          failed_when: false
+
+        - name: Show startup failure diagnostics
+          ansible.builtin.debug:
+            msg:
+              systemctl_status: "{{ mcp_systemctl_status.stdout | default('') }}"
+              journalctl: "{{ mcp_journal.stdout | default('') }}"
+
+        - name: Fail because MCP port did not become ready
+          ansible.builtin.fail:
+            msg: >-
+              {{ mcp_service_name }} did not listen on
+              {{ mcp_listen_host }}:{{ mcp_listen_port }} within the timeout.
+              See systemctl/journal diagnostics above.
+
+    - name: Validate MCP endpoint with initialize request
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ mcp_listen_port }}{{ mcp_path }}"
+        method: POST
+        status_code: [200, 202]
+        headers:
+          Content-Type: application/json
+          Accept: application/json, text/event-stream
+        body_format: json
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: initialize
+          params:
+            protocolVersion: "2024-11-05"
+            capabilities: {}
+            clientInfo:
+              name: aap-bootstrap-rhel-mcp
+              version: "1.0.0"
+        return_content: true
+        timeout: 30
+      register: mcp_initialize
+      retries: 5
+      delay: 3
+      until: mcp_initialize is succeeded
 
     - name: Report bootstrap complete
       ansible.builtin.debug:
         msg: >-
-          linux-mcp-server is listening on {{ mcp_listen_host }}:{{ mcp_listen_port }}{{ mcp_path }}.
-          OpenShift Service/Route can target VM port {{ mcp_listen_port }}.
+          linux-mcp-server is active with ExecStart matching
+          '{{ mcp_exec_start | regex_replace("\\s+", " ") }}'
+          and answered MCP initialize on
+          127.0.0.1:{{ mcp_listen_port }}{{ mcp_path }}.
+          Bound to {{ mcp_listen_host }} with host-mode {{ mcp_host_mode }};
+          do not expose publicly without authentication.
 
   handlers:
     - name: Reload systemd

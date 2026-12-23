@@ -1,5 +1,5 @@
 [Unit]
-Description=Linux MCP Server (HTTP)
+Description=Linux MCP Server (streamable HTTP)
 Documentation=https://rhel-lightspeed.github.io/linux-mcp-server/
 After=network-online.target
 Wants=network-online.target
@@ -7,7 +7,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-{{ mcp_env_file }}
-ExecStart={{ mcp_binary }}
+ExecStart=/usr/bin/linux-mcp-server --transport streamable_http --host 0.0.0.0 --port 8000 --path /mcp --host-mode LOCAL_ONLY
 Restart=on-failure
 RestartSec=5
 User=root
